@@ -85,9 +85,23 @@ pub(crate) enum Command<'a> {
     OutputFormat(OutputFormat<'a>),
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum InsertPosition {
+    Before,
+    After,
+}
+
+#[derive(derive_more::Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct InsertDirective<'a> {
+    pub(crate) position: InsertPosition,
+    #[debug("{}", String::from_utf8_lossy(section))]
+    pub(crate) section: &'a [u8],
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Sections<'a> {
     pub(crate) commands: Vec<SectionCommand<'a>>,
+    pub(crate) insert: Option<InsertDirective<'a>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1192,7 +1206,31 @@ fn parse_sections<'input>(input: &mut &'input BStr) -> winnow::Result<Sections<'
     skip_comments_and_whitespace(input)?;
     let (commands, _) = repeat_till(0.., parse_section_command, '}').parse_next(input)?;
     skip_comments_and_whitespace(input)?;
-    Ok(Sections { commands })
+    let insert = parse_optional_insert_directive(input)?;
+    Ok(Sections { commands, insert })
+}
+
+fn parse_optional_insert_directive<'input>(
+    input: &mut &'input BStr,
+) -> winnow::Result<Option<InsertDirective<'input>>> {
+    if opt(parse_token.verify(|t: &&[u8]| *t == b"INSERT"))
+        .parse_next(input)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+
+    skip_comments_and_whitespace(input)?;
+    let position = match parse_token(input)? {
+        b"AFTER" => InsertPosition::After,
+        b"BEFORE" => InsertPosition::Before,
+        _ => return Err(ContextError::new()),
+    };
+    skip_comments_and_whitespace(input)?;
+    let section = parse_token(input)?;
+    skip_comments_and_whitespace(input)?;
+    opt(';').parse_next(input)?;
+    Ok(Some(InsertDirective { position, section }))
 }
 
 fn parse_section_command<'input>(
@@ -1840,6 +1878,7 @@ mod tests {
                                 attributes: None,
                             })),
                         ],
+                        insert: None,
                     }),
                 ],
             },
@@ -2075,6 +2114,7 @@ mod tests {
                             fill: None,
                             attributes: None,
                         }))],
+                        insert: None,
                     }),
                     Command::Assert(AssertCommand {
                         expression: Box::new(Expression::Compare(
@@ -2130,6 +2170,7 @@ mod tests {
                             remainder: b"",
                         }),
                     ],
+                    insert: None,
                 })],
             },
         );
@@ -2527,5 +2568,71 @@ mod tests {
             ",
         );
         assert!(script.is_err());
+    }
+
+    #[test]
+    fn test_sections_insert_after_and_before() {
+        let hare = parse_script(
+            r"
+            SECTIONS {
+                .data.hare_init_array : {
+                    PROVIDE_HIDDEN (__hare_init_array_start = .);
+                    KEEP (*(.data.hare_init_array))
+                    PROVIDE_HIDDEN (__hare_init_array_end = .);
+                }
+
+                .data.hare_fini_array : {
+                    PROVIDE_HIDDEN (__hare_fini_array_start = .);
+                    KEEP (*(.data.hare_fini_array))
+                    PROVIDE_HIDDEN (__hare_fini_array_end = .);
+                }
+
+                .data.hare_test_array : {
+                    PROVIDE_HIDDEN (__hare_test_array_start = .);
+                    KEEP (*(.data.hare_test_array))
+                    PROVIDE_HIDDEN (__hare_test_array_end = .);
+                }
+            } INSERT AFTER .data;
+            ",
+        )
+        .unwrap();
+
+        let [Command::Sections(sections)] = hare.commands.as_slice() else {
+            panic!("expected single SECTIONS command");
+        };
+        assert_eq!(sections.commands.len(), 3);
+        assert_eq!(
+            sections.insert,
+            Some(InsertDirective {
+                position: InsertPosition::After,
+                section: b".data",
+            })
+        );
+
+        let before = parse_script(
+            r"
+            SECTIONS {
+                .custom_before : { *(.custom_before) }
+            } INSERT BEFORE .rodata
+            ",
+        )
+        .unwrap();
+        let [Command::Sections(sections)] = before.commands.as_slice() else {
+            panic!("expected single SECTIONS command");
+        };
+        assert_eq!(
+            sections.insert,
+            Some(InsertDirective {
+                position: InsertPosition::Before,
+                section: b".rodata",
+            })
+        );
+    }
+
+    #[test]
+    fn test_sections_insert_invalid() {
+        assert!(parse_script("SECTIONS { .foo : { *(.foo) } } INSERT SIDEWAYS .data;").is_err());
+        assert!(parse_script("SECTIONS { .foo : { *(.foo) } } INSERT AFTER;").is_err());
+        assert!(parse_script("SECTIONS { .foo : { *(.foo) } } INSERT").is_err());
     }
 }

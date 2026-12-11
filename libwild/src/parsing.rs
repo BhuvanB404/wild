@@ -124,6 +124,7 @@ pub(crate) enum SymbolPlacement<'data, P: Platform> {
 pub(crate) enum SymbolLoc {
     SectionStartRelative(OutputSectionId),
     SectionEndRelative(OutputSectionId),
+    SectionStart(OutputSectionId),
     SectionEnd(OutputSectionId),
     FirstSection,
     LocationCounter(LocationCounterIndex, Option<OutputSectionId>),
@@ -135,6 +136,7 @@ impl SymbolLoc {
         match self {
             SymbolLoc::SectionStartRelative(id)
             | SymbolLoc::SectionEndRelative(id)
+            | SymbolLoc::SectionStart(id)
             | SymbolLoc::SectionEnd(id) => Some(*id),
             SymbolLoc::LocationCounter(_, section_id) => *section_id,
             SymbolLoc::FirstSection | SymbolLoc::None => None,

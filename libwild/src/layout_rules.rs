@@ -65,6 +65,7 @@ impl<'data> LayoutRules<'data> {
 #[derive(Default)]
 pub(crate) struct LayoutRulesBuilder<'data> {
     rules: Vec<SectionRule<'data>>,
+    insert_rules: Vec<SectionRule<'data>>,
     num_location_counters: usize,
 }
 
@@ -231,7 +232,7 @@ impl<'data> LayoutRulesBuilder<'data> {
         args: &P::Args,
         has_section_table: &mut bool,
     ) -> Result<ProcessedLinkerScript<'data, P>> {
-        let mut symbol_defs = Vec::new();
+        let mut symbol_defs: Vec<InternalSymDefInfo<'data, P>> = Vec::new();
         let mut memory_regions = Vec::new();
         let mut program_headers = Vec::new();
         let mut location_counters = Vec::new();
@@ -267,7 +268,28 @@ impl<'data> LayoutRulesBuilder<'data> {
                 });
                 symbol_defs.push(crate::parsing::InternalSymDefInfo::new(placement, b""));
             } else if let linker_script::Command::Sections(sections) = cmd {
-                *has_section_table = true;
+                let is_insert = sections.insert.is_some();
+                if !is_insert {
+                    *has_section_table = true;
+                }
+                let saved_outer_state = is_insert.then(|| (current_section_id, loc.clone()));
+                if is_insert {
+                    current_section_id = None;
+                    loc = SymbolLoc::FirstSection;
+                }
+                let mut block_sections = Vec::new();
+                let mut leading_symbol_def_indices: Vec<usize> = Vec::new();
+                let mut leading_lc_indices: Vec<usize> = Vec::new();
+                let target_rules = if is_insert {
+                    &mut self.insert_rules
+                } else {
+                    &mut self.rules
+                };
+                let target_sections = if is_insert {
+                    &mut block_sections
+                } else {
+                    &mut ordered_sections
+                };
                 let mut section_start_lc_idx = last_lc_idx;
                 for sec_cmd in &sections.commands {
                     match sec_cmd {
@@ -277,7 +299,7 @@ impl<'data> LayoutRulesBuilder<'data> {
                                     match contents_cmd {
                                         ContentsCommand::Matcher(matcher) => {
                                             for pattern in &matcher.input_section_name_patterns {
-                                                self.add_section_rule(SectionRule::new(
+                                                target_rules.push(SectionRule::new(
                                                     pattern.name,
                                                     matcher.input_file_pattern,
                                                     crate::layout_rules::SectionRuleOutcome::Discard,
@@ -339,7 +361,28 @@ impl<'data> LayoutRulesBuilder<'data> {
                                 sec.attributes.as_ref(),
                                 true,
                             );
-                            ordered_sections.push(primary_section_id);
+                            if !is_insert || !target_sections.contains(&primary_section_id) {
+                                target_sections.push(primary_section_id);
+                            }
+                            if is_insert && current_section_id.is_none() {
+                                let anchor = SymbolLoc::SectionStart(primary_section_id);
+                                for &sym_idx in &leading_symbol_def_indices {
+                                    if let SymbolPlacement::Redirect(redirect) =
+                                        &mut symbol_defs[sym_idx].placement
+                                        && redirect.loc == SymbolLoc::FirstSection
+                                    {
+                                        redirect.loc = anchor.clone();
+                                    }
+                                }
+                                for &lc_idx in &leading_lc_indices {
+                                    if let LocationCounter::Absolute(_, lc_loc) =
+                                        &mut location_counters[lc_idx]
+                                        && *lc_loc == SymbolLoc::FirstSection
+                                    {
+                                        *lc_loc = anchor.clone();
+                                    }
+                                }
+                            }
                             current_section_id = Some(primary_section_id);
                             loc = SymbolLoc::SectionEnd(primary_section_id);
 
@@ -389,7 +432,7 @@ impl<'data> LayoutRulesBuilder<'data> {
                                                 primary_section_id, output_info
                                             );
 
-                                            self.add_section_rule(SectionRule::new(
+                                            target_rules.push(SectionRule::new(
                                                 pattern.name,
                                                 matcher.input_file_pattern,
                                                 outcome,
@@ -466,12 +509,19 @@ impl<'data> LayoutRulesBuilder<'data> {
                             section_start_lc_idx = last_lc_idx;
                         }
                         SectionCommand::SetLocation(new_location) => {
+                            let local_lc_idx = location_counters.len();
                             location_counters
                                 .push(LocationCounter::Absolute(new_location.address.clone(), loc));
+                            if is_insert && current_section_id.is_none() {
+                                leading_lc_indices.push(local_lc_idx);
+                            }
                             loc = SymbolLoc::LocationCounter(last_lc_idx, None);
-                            if current_section_id.is_none() && self.num_location_counters == 0 {
+                            if !is_insert
+                                && current_section_id.is_none()
+                                && !output_sections.has_custom_base_address()
+                            {
                                 output_sections.set_base_address(new_location.address.clone());
-                                section_start_lc_idx = location_counters.len();
+                                section_start_lc_idx = last_lc_idx + 1;
                             }
                             last_lc_idx += 1;
                         }
@@ -481,6 +531,9 @@ impl<'data> LayoutRulesBuilder<'data> {
                                 expression: Expression::Assert(assert_cmd.clone()),
                                 loc: loc.clone(),
                             });
+                            if is_insert && current_section_id.is_none() {
+                                leading_symbol_def_indices.push(symbol_defs.len());
+                            }
                             symbol_defs.push(InternalSymDefInfo::new(placement, b""));
                         }
                         SectionCommand::Provide(provide) => {
@@ -489,6 +542,9 @@ impl<'data> LayoutRulesBuilder<'data> {
                                 expression: provide.value.clone(),
                                 loc: loc.clone(),
                             });
+                            if is_insert && current_section_id.is_none() {
+                                leading_symbol_def_indices.push(symbol_defs.len());
+                            }
                             symbol_defs.push(
                                 InternalSymDefInfo::new(placement, provide.name)
                                     .with_hidden(provide.hidden),
@@ -500,9 +556,40 @@ impl<'data> LayoutRulesBuilder<'data> {
                                 expression: assignment.expr.clone(),
                                 loc: loc.clone(),
                             });
+                            if is_insert && current_section_id.is_none() {
+                                leading_symbol_def_indices.push(symbol_defs.len());
+                            }
                             symbol_defs.push(InternalSymDefInfo::new(placement, assignment.name));
                         }
                     }
+                }
+                if let Some(directive) = sections.insert {
+                    if block_sections.is_empty()
+                        && !leading_symbol_def_indices.is_empty()
+                        && let Some(target_id) =
+                            output_sections.section_id_by_name(SectionName(directive.section))
+                    {
+                        let anchor = match directive.position {
+                            linker_script::InsertPosition::Before => {
+                                SymbolLoc::SectionStart(target_id)
+                            }
+                            linker_script::InsertPosition::After => {
+                                SymbolLoc::SectionEnd(target_id)
+                            }
+                        };
+                        for &sym_idx in &leading_symbol_def_indices {
+                            if let SymbolPlacement::Redirect(redirect) =
+                                &mut symbol_defs[sym_idx].placement
+                                && redirect.loc == SymbolLoc::FirstSection
+                            {
+                                redirect.loc = anchor.clone();
+                            }
+                        }
+                    }
+                }
+                if let Some((outer_section_id, outer_loc)) = saved_outer_state {
+                    current_section_id = outer_section_id;
+                    loc = outer_loc;
                 }
             } else if let linker_script::Command::Assert(assert_cmd) = cmd {
                 let placement = SymbolPlacement::Redirect(Redirect {
@@ -559,6 +646,12 @@ impl<'data> LayoutRulesBuilder<'data> {
     pub(crate) fn build<P: Platform>(mut self, args: &P::Args) -> LayoutRules<'data> {
         let has_linker_script = !self.rules.is_empty();
         let section_rules = if has_linker_script {
+            self.rules.splice(0..0, self.insert_rules.drain(..));
+            P::linker_script_rules_pre_build(&mut self);
+            SectionRules::from_rules(&self.rules)
+        } else if !self.insert_rules.is_empty() {
+            self.rules = std::mem::take(&mut self.insert_rules);
+            self.rules.extend(P::default_layout_rules(args));
             P::linker_script_rules_pre_build(&mut self);
             SectionRules::from_rules(&self.rules)
         } else {

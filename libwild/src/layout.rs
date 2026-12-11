@@ -6800,7 +6800,7 @@ fn compute_layout_sections<'data, P: Platform>(
     for event in output_order {
         match event {
             OrderEvent::SetLocation(expr, mut loc, idx) => {
-                if matches!(loc, SymbolLoc::SectionEnd(_)) {
+                if matches!(loc, SymbolLoc::SectionEnd(_) | SymbolLoc::SectionStart(_)) {
                     resolved_lc[idx] = ResolvedLocationCounter {
                         value: mem_offset,
                         section_offset: None,

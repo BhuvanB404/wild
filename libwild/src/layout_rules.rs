@@ -23,6 +23,7 @@ use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::SectionIdentity;
 use crate::output_section_id::SectionLocationInfo;
 use crate::output_section_id::SectionName;
+use crate::parsing::InsertSections;
 use crate::parsing::InternalSymDefInfo;
 use crate::parsing::ProcessedLinkerScript;
 use crate::parsing::Redirect;
@@ -237,6 +238,7 @@ impl<'data> LayoutRulesBuilder<'data> {
         let mut program_headers = Vec::new();
         let mut location_counters = Vec::new();
         let mut ordered_sections = Vec::new();
+        let mut insert_sections = Vec::new();
 
         let mut current_section_id = None;
         let mut loc = SymbolLoc::FirstSection;
@@ -520,7 +522,8 @@ impl<'data> LayoutRulesBuilder<'data> {
                                 && current_section_id.is_none()
                                 && !output_sections.has_custom_base_address()
                             {
-                                output_sections.set_base_address(new_location.address.clone());
+                                output_sections
+                                    .set_base_address(new_location.address.clone(), last_lc_idx);
                                 section_start_lc_idx = last_lc_idx + 1;
                             }
                             last_lc_idx += 1;
@@ -586,6 +589,10 @@ impl<'data> LayoutRulesBuilder<'data> {
                             }
                         }
                     }
+                    insert_sections.push(InsertSections {
+                        directive,
+                        sections: block_sections,
+                    });
                 }
                 if let Some((outer_section_id, outer_loc)) = saved_outer_state {
                     current_section_id = outer_section_id;
@@ -640,6 +647,7 @@ impl<'data> LayoutRulesBuilder<'data> {
             program_headers,
             location_counters,
             ordered_sections,
+            insert_sections,
         })
     }
 

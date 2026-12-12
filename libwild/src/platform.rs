@@ -1225,7 +1225,12 @@ pub(crate) trait Platform:
         secondary: &OutputSectionMap<Vec<OutputSectionId>>,
         _linker_scripts: &[&SequencedLinkerScript<'data, Self>],
         location_counters: &[crate::layout_rules::LocationCounter<'data>],
+        insert_directives: &[crate::output_section_id::ResolvedInsertDirective<'_>],
     ) -> Result<(OutputOrder<'data>, ProgramSegments<Self::ProgramSegmentDef>)> {
+        crate::ensure!(
+            insert_directives.is_empty(),
+            "INSERT directives in linker scripts are not supported on this platform"
+        );
         Ok(Self::build_output_order_and_program_segments(
             custom,
             output_kind,
@@ -1242,7 +1247,12 @@ pub(crate) trait Platform:
         secondary: &OutputSectionMap<Vec<OutputSectionId>>,
         _linker_scripts: &[&SequencedLinkerScript<'data, Self>],
         location_counters: &[crate::layout_rules::LocationCounter<'data>],
+        insert_directives: &[crate::output_section_id::ResolvedInsertDirective<'_>],
     ) -> Result<(OutputOrder<'data>, ProgramSegments<Self::ProgramSegmentDef>)> {
+        crate::ensure!(
+            insert_directives.is_empty(),
+            "INSERT directives in linker scripts are not supported on this platform"
+        );
         Ok(Self::build_output_order_and_program_segments(
             custom,
             output_kind,
@@ -1891,6 +1901,12 @@ pub(crate) trait SectionAttributes:
 
     /// Called for custom sections that return true to `is_null`.
     fn set_to_default_type(&mut self) {}
+
+    /// Returns safe attributes to inherit for an empty inserted section placed relative to a
+    /// target section with these attributes.
+    fn inherited_for_empty_section(&self) -> Self {
+        *self
+    }
 }
 
 pub(crate) struct SourceInfo(pub(crate) Option<SourceInfoDetails>);

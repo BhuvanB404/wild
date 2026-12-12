@@ -372,6 +372,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &mut output_sections,
         &must_keep_sections,
     );
+    output_sections.propagate_inserted_section_attributes(&linker_scripts);
 
     let mut location_counters = Vec::new();
     for script in &linker_scripts {

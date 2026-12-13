@@ -372,6 +372,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &mut output_sections,
         &must_keep_sections,
     );
+    output_sections.propagate_inserted_section_attributes(&linker_scripts);
 
     let mut location_counters = Vec::new();
     for script in &linker_scripts {
@@ -6800,7 +6801,7 @@ fn compute_layout_sections<'data, P: Platform>(
     for event in output_order {
         match event {
             OrderEvent::SetLocation(expr, mut loc, idx) => {
-                if matches!(loc, SymbolLoc::SectionEnd(_)) {
+                if matches!(loc, SymbolLoc::SectionEnd(_) | SymbolLoc::SectionStart(_)) {
                     resolved_lc[idx] = ResolvedLocationCounter {
                         value: mem_offset,
                         section_offset: None,

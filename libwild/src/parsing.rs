@@ -60,6 +60,12 @@ pub(crate) struct ParsedInputObject<'data, P: Platform> {
 }
 
 #[derive(Debug)]
+pub(crate) struct InsertSections<'data> {
+    pub(crate) directive: crate::linker_script::InsertDirective<'data>,
+    pub(crate) sections: Vec<OutputSectionId>,
+}
+
+#[derive(Debug)]
 pub(crate) struct ProcessedLinkerScript<'data, P: Platform> {
     pub(crate) input: InputRef<'data>,
     pub(crate) symbol_defs: Vec<InternalSymDefInfo<'data, P>>,
@@ -67,6 +73,7 @@ pub(crate) struct ProcessedLinkerScript<'data, P: Platform> {
     pub(crate) program_headers: Vec<crate::linker_script::Phdr<'data>>,
     pub(crate) location_counters: Vec<LocationCounter<'data>>,
     pub(crate) ordered_sections: Vec<OutputSectionId>,
+    pub(crate) insert_sections: Vec<InsertSections<'data>>,
 }
 
 #[derive(Debug)]
@@ -124,6 +131,7 @@ pub(crate) enum SymbolPlacement<'data, P: Platform> {
 pub(crate) enum SymbolLoc {
     SectionStartRelative(OutputSectionId),
     SectionEndRelative(OutputSectionId),
+    SectionStart(OutputSectionId),
     SectionEnd(OutputSectionId),
     FirstSection,
     LocationCounter(LocationCounterIndex, Option<OutputSectionId>),
@@ -135,6 +143,7 @@ impl SymbolLoc {
         match self {
             SymbolLoc::SectionStartRelative(id)
             | SymbolLoc::SectionEndRelative(id)
+            | SymbolLoc::SectionStart(id)
             | SymbolLoc::SectionEnd(id) => Some(*id),
             SymbolLoc::LocationCounter(_, section_id) => *section_id,
             SymbolLoc::FirstSection | SymbolLoc::None => None,

@@ -17,12 +17,14 @@
 use crate::Result;
 use crate::alignment::Alignment;
 use crate::alignment::NUM_ALIGNMENTS;
+use crate::error::Context as _;
 use crate::grouping::SequencedLinkerScript;
 use crate::input_section_id::InputSectionIndex;
 use crate::layout_rules::LocationCounter;
 use crate::layout_rules::SectionKind;
 use crate::linker_script;
 use crate::linker_script::Expression;
+use crate::linker_script::InsertPosition;
 use crate::output_kind::OutputKind;
 use crate::output_section_map::OutputSectionMap;
 use crate::output_section_part_map::OutputSectionPartMap;
@@ -38,6 +40,7 @@ use crate::program_segments::ProgramSegments;
 use crate::verbose_timing_phase;
 use core::slice;
 use hashbrown::HashMap;
+use hashbrown::HashSet;
 use itertools::multizip;
 use std::fmt::Debug;
 use std::fmt::Display;
@@ -100,6 +103,7 @@ pub(crate) struct OutputSections<'data, P: Platform> {
     /// The base address for our output binary.
     pub(crate) base_address: Expression<'data>,
     pub(crate) has_custom_base_address: bool,
+    base_address_lc_idx: Option<LocationCounterIndex>,
     pub(crate) section_infos: OutputSectionMap<SectionOutputInfo<'data, P>>,
 
     // TODO: Consider moving this to Layout. We can't populate this until we know which output
@@ -159,6 +163,7 @@ pub(crate) struct OutputOrderBuilder<'scope, 'data, P: Platform> {
     /// `PROGRAM_SEGMENT_DEFS`.
     active_segment_kinds: Vec<Option<ProgramSegmentId>>,
     active_segment_regions: Vec<Option<&'data [u8]>>,
+    active_segment_has_nobits: Vec<bool>,
 
     output_sections: &'scope OutputSections<'data, P>,
     secondary: &'scope OutputSectionMap<Vec<OutputSectionId>>,
@@ -167,7 +172,7 @@ pub(crate) struct OutputOrderBuilder<'scope, 'data, P: Platform> {
     has_custom_layout: bool,
     custom_phdrs_include_headers: bool,
     location_counters: &'scope [crate::layout_rules::LocationCounter<'data>],
-    last_location_counter: Option<LocationCounterIndex>,
+    emitted_location_counters: Vec<bool>,
     first_section: Option<OutputSectionId>,
 }
 
@@ -181,6 +186,13 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
         location_counters: &'scope [crate::layout_rules::LocationCounter<'data>],
     ) -> Self {
         let segment_defs_count = segment_defs.len();
+        let mut emitted_location_counters = vec![false; location_counters.len()];
+        if !has_custom_phdrs
+            && let Some(base_lc_idx) = output_sections.base_address_lc_idx()
+            && let Some(slot) = emitted_location_counters.get_mut(base_lc_idx)
+        {
+            *slot = true;
+        }
         Self {
             events: Vec::new(),
             program_segments: ProgramSegments::empty(has_custom_phdrs),
@@ -188,13 +200,14 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
             output_sections,
             active_segment_kinds: vec![None; segment_defs_count],
             active_segment_regions: vec![None; segment_defs_count],
+            active_segment_has_nobits: vec![false; segment_defs_count],
             secondary,
             output_kind,
             has_custom_phdrs,
             has_custom_layout: has_custom_phdrs,
             custom_phdrs_include_headers: false,
             location_counters,
-            last_location_counter: location_counters.last().map(|_| 0),
+            emitted_location_counters,
             first_section: None,
         }
     }
@@ -203,18 +216,16 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
         self.location_counters.len()
     }
 
-    pub(crate) fn emit_location_counters_up_to(&mut self, lc_end: LocationCounterIndex) {
-        if let Some(lc_start) = self.last_location_counter {
-            self.emit_location_counters(lc_start, lc_end);
-        }
-    }
-
     pub(crate) fn emit_location_counters(
         &mut self,
         lc_start: LocationCounterIndex,
         lc_end: LocationCounterIndex,
     ) {
         for idx in lc_start..lc_end {
+            if self.emitted_location_counters[idx] {
+                continue;
+            }
+            self.emitted_location_counters[idx] = true;
             let lc = &self.location_counters[idx];
             match lc {
                 LocationCounter::Absolute(expr, loc) => {
@@ -232,7 +243,6 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
                 }
             }
         }
-        self.last_location_counter = self.last_location_counter.map(|l| l.max(lc_end));
     }
 
     pub(crate) fn add_section(&mut self, section_id: OutputSectionId) {
@@ -339,6 +349,7 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
         {
             self.events.push(OrderEvent::SegmentEnd(segment_id));
             self.active_segment_regions[def_index] = None;
+            self.active_segment_has_nobits[def_index] = false;
         }
     }
 
@@ -376,59 +387,76 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
             .is_some()
         {
             // If we're setting the location, then first end all active segments.
-            for (id, region) in self
-                .active_segment_kinds
-                .iter_mut()
-                .zip(&mut self.active_segment_regions)
-            {
+            for (id, region, has_nobits) in multizip((
+                &mut self.active_segment_kinds,
+                &mut self.active_segment_regions,
+                &mut self.active_segment_has_nobits,
+            )) {
                 if let Some(id) = id.take() {
                     stop.push(id);
                     *region = None;
+                    *has_nobits = false;
                 }
             }
         }
 
         let section_region = section_info.region_name;
+        let is_load_nobits = section_info.section_attributes.is_alloc()
+            && section_info.section_attributes.is_no_bits()
+            && !section_info
+                .section_attributes
+                .occupies_only_tls_address_space();
+        let has_data_in_file = !section_info.section_attributes.is_no_bits();
         multizip((
             self.segment_defs.iter().copied(),
             self.active_segment_kinds.iter_mut(),
             self.active_segment_regions.iter_mut(),
+            self.active_segment_has_nobits.iter_mut(),
         ))
-        .for_each(|(segment_def, active_id, active_region)| {
-            let should_be_active = self
-                .output_sections
-                .should_include_in_segment(section_id, segment_def);
+        .for_each(
+            |(segment_def, active_id, active_region, active_has_nobits)| {
+                let should_be_active = self
+                    .output_sections
+                    .should_include_in_segment(section_id, segment_def);
 
-            match (active_id.as_ref(), should_be_active) {
-                // Remain inactive
-                (None, false) => {}
+                match (active_id.as_ref(), should_be_active) {
+                    // Remain inactive
+                    (None, false) => {}
 
-                // Remain active
-                (Some(segment_id), true) => {
-                    if *active_region != section_region {
-                        stop.push(*segment_id);
-                        let new_segment_id = self.program_segments.add_segment(segment_def);
-                        start.push(new_segment_id);
-                        *active_id = Some(new_segment_id);
+                    // Remain active
+                    (Some(segment_id), true) => {
+                        let nobits_to_progbits =
+                            segment_def.is_loadable() && *active_has_nobits && has_data_in_file;
+                        if *active_region != section_region || nobits_to_progbits {
+                            stop.push(*segment_id);
+                            let new_segment_id = self.program_segments.add_segment(segment_def);
+                            start.push(new_segment_id);
+                            *active_id = Some(new_segment_id);
+                            *active_region = section_region;
+                            *active_has_nobits = segment_def.is_loadable() && is_load_nobits;
+                        } else if segment_def.is_loadable() && is_load_nobits {
+                            *active_has_nobits = true;
+                        }
+                    }
+                    // Start segment
+                    (None, true) => {
+                        let segment_id = self.program_segments.add_segment(segment_def);
+                        start.push(segment_id);
+                        *active_id = Some(segment_id);
                         *active_region = section_region;
+                        *active_has_nobits = segment_def.is_loadable() && is_load_nobits;
+                    }
+
+                    // End segment
+                    (Some(segment_id), false) => {
+                        stop.push(*segment_id);
+                        *active_id = None;
+                        *active_region = None;
+                        *active_has_nobits = false;
                     }
                 }
-                // Start segment
-                (None, true) => {
-                    let segment_id = self.program_segments.add_segment(segment_def);
-                    start.push(segment_id);
-                    *active_id = Some(segment_id);
-                    *active_region = section_region;
-                }
-
-                // End segment
-                (Some(segment_id), false) => {
-                    stop.push(*segment_id);
-                    *active_id = None;
-                    *active_region = None;
-                }
-            }
-        });
+            },
+        );
 
         (stop, start)
     }
@@ -463,9 +491,7 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
     }
 
     pub(crate) fn build(mut self) -> (OutputOrder<'data>, ProgramSegments<P::ProgramSegmentDef>) {
-        if let Some(lc) = self.last_location_counter {
-            self.emit_location_counters(lc, self.location_counters.len());
-        }
+        self.emit_location_counters(0, self.location_counters.len());
 
         for segment_id in self.active_segment_kinds.into_iter().flatten() {
             self.events.push(OrderEvent::SegmentEnd(segment_id));
@@ -495,6 +521,55 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
 
         (order, self.program_segments)
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ResolvedInsertDirective<'a> {
+    pub(crate) target: OutputSectionId,
+    pub(crate) position: InsertPosition,
+    pub(crate) sections: &'a [OutputSectionId],
+}
+
+pub(crate) fn apply_insert_directives<P: Platform>(
+    order: &mut Vec<OutputSectionId>,
+    directives: &[ResolvedInsertDirective<'_>],
+    output_sections: &OutputSections<'_, P>,
+) -> Result {
+    for dir in directives {
+        let mut unique_sections = Vec::with_capacity(dir.sections.len());
+        for &id in dir.sections {
+            if !unique_sections.contains(&id) {
+                unique_sections.push(id);
+            }
+        }
+        order.retain(|id| !unique_sections.contains(id));
+
+        let pos = order
+            .iter()
+            .position(|&id| id == dir.target)
+            .with_context(|| match unique_sections.first() {
+                Some(&first) => format!(
+                    "Unable to insert {} {} {}",
+                    output_sections.display_name(first),
+                    dir.position.as_str(),
+                    output_sections.display_name(dir.target),
+                ),
+                None => format!(
+                    "Unable to insert {} {}",
+                    dir.position.as_str(),
+                    output_sections.display_name(dir.target),
+                ),
+            })?;
+        if unique_sections.is_empty() {
+            continue;
+        }
+        let insert_idx = match dir.position {
+            InsertPosition::Before => pos,
+            InsertPosition::After => pos + 1,
+        };
+        order.splice(insert_idx..insert_idx, unique_sections);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -993,6 +1068,7 @@ impl<'data, P: Platform> OutputSections<'data, P> {
             section_infos: OutputSectionMap::from_values(section_infos),
             base_address,
             has_custom_base_address: false,
+            base_address_lc_idx: None,
             custom_by_identity: HashMap::new(),
             output_section_indexes: Default::default(),
             init_fini_by_priority: HashMap::new(),
@@ -1033,6 +1109,51 @@ impl<'data, P: Platform> OutputSections<'data, P> {
         sid
     }
 
+    /// Propagates safe section attributes and PHDR assignments between `INSERT` target sections
+    /// and their inserted sections before output ordering.
+    pub(crate) fn propagate_inserted_section_attributes(
+        &mut self,
+        linker_scripts: &[&SequencedLinkerScript<'data, P>],
+    ) {
+        for script in linker_scripts {
+            for ins in &script.parsed.insert_sections {
+                let Some(target) = self.section_id_by_name(SectionName(ins.directive.section))
+                else {
+                    continue;
+                };
+
+                // If a custom target section (e.g. `.data` in a full linker script) has no input
+                // sections of its own, inherit safe attributes from the first populated inserted
+                // section so the target is not misclassified into `custom.nonalloc` after `.bss`.
+                if self.section_infos.get(target).section_attributes.is_null()
+                    && let Some(first_attrs) = ins.sections.iter().find_map(|&id| {
+                        let attrs = self.section_infos.get(id).section_attributes;
+                        (!attrs.is_null()).then(|| attrs.inherited_for_empty_section())
+                    })
+                {
+                    self.section_infos.get_mut(target).section_attributes = first_attrs;
+                }
+
+                let target_info = self.section_infos.get(target);
+                let inherited_attrs = target_info.section_attributes.inherited_for_empty_section();
+                let target_phdrs = target_info.phdrs.clone();
+
+                for &section_id in &ins.sections {
+                    let info = self.section_infos.get_mut(section_id);
+                    if info.section_attributes.is_null() && !inherited_attrs.is_null() {
+                        info.section_attributes = inherited_attrs;
+                    }
+                    if info.phdrs.is_empty()
+                        && info.section_attributes.is_alloc()
+                        && !target_phdrs.is_empty()
+                    {
+                        info.phdrs = target_phdrs.clone();
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn output_order(
         &self,
         output_kind: OutputKind,
@@ -1053,6 +1174,34 @@ impl<'data, P: Platform> OutputSections<'data, P> {
         }
         let has_custom_layout = has_custom_phdrs || has_section_table;
 
+        let mut inserted_section_ids = HashSet::new();
+        let mut insert_directives = Vec::new();
+        for script in linker_scripts {
+            for ins in &script.parsed.insert_sections {
+                let target = self
+                    .section_id_by_name(SectionName(ins.directive.section))
+                    .with_context(|| match ins.sections.first() {
+                        Some(&first) => format!(
+                            "Unable to insert {} {} `{}`: target section not found",
+                            self.display_name(first),
+                            ins.directive.position.as_str(),
+                            SectionName(ins.directive.section),
+                        ),
+                        None => format!(
+                            "Unable to insert {} `{}`: target section not found",
+                            ins.directive.position.as_str(),
+                            SectionName(ins.directive.section),
+                        ),
+                    })?;
+                inserted_section_ids.extend(ins.sections.iter().copied());
+                insert_directives.push(ResolvedInsertDirective {
+                    target,
+                    position: ins.directive.position,
+                    sections: &ins.sections,
+                });
+            }
+        }
+
         let mut custom = CustomSectionIds::default();
 
         let mut secondary: OutputSectionMap<Vec<OutputSectionId>> = self.new_section_map();
@@ -1064,6 +1213,10 @@ impl<'data, P: Platform> OutputSections<'data, P> {
             }
 
             if !id.is_regular::<P>() && P::single_part_id(id).is_none() {
+                return;
+            }
+
+            if inserted_section_ids.contains(&id) {
                 return;
             }
 
@@ -1124,8 +1277,9 @@ impl<'data, P: Platform> OutputSections<'data, P> {
                 &secondary,
                 linker_scripts,
                 location_counters,
+                &insert_directives,
             )
-        } else if has_section_table {
+        } else if has_section_table || !insert_directives.is_empty() {
             P::build_output_order_with_section_table(
                 &custom,
                 output_kind,
@@ -1133,6 +1287,7 @@ impl<'data, P: Platform> OutputSections<'data, P> {
                 &secondary,
                 linker_scripts,
                 location_counters,
+                &insert_directives,
             )
         } else {
             Ok(P::build_output_order_and_program_segments(
@@ -1265,13 +1420,22 @@ impl<'data, P: Platform> OutputSections<'data, P> {
         P::will_emit_section_symbol_for_partial_objects(self, section_id)
     }
 
-    pub(crate) fn set_base_address(&mut self, base_address: Expression<'data>) {
+    pub(crate) fn set_base_address(
+        &mut self,
+        base_address: Expression<'data>,
+        lc_idx: LocationCounterIndex,
+    ) {
         self.base_address = base_address;
         self.has_custom_base_address = true;
+        self.base_address_lc_idx = Some(lc_idx);
     }
 
     pub(crate) fn has_custom_base_address(&self) -> bool {
         self.has_custom_base_address
+    }
+
+    pub(crate) fn base_address_lc_idx(&self) -> Option<LocationCounterIndex> {
+        self.base_address_lc_idx
     }
 
     #[cfg(test)]
@@ -1524,4 +1688,93 @@ pub(crate) struct SectionLocationInfo<'data> {
 
 pub(crate) const fn num_built_in_sections<P: Platform>() -> usize {
     regular_section_base::<P>().as_usize() + P::NUM_BUILT_IN_REGULAR_SECTIONS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_insert_directives() {
+        let output_sections = OutputSections::<crate::elf::Elf64>::for_testing();
+        let ro = output_sections
+            .section_id_by_name(SectionName(b"ro"))
+            .unwrap();
+        let exec = output_sections
+            .section_id_by_name(SectionName(b"exec"))
+            .unwrap();
+        let data = output_sections
+            .section_id_by_name(SectionName(b"data"))
+            .unwrap();
+        let bss = output_sections
+            .section_id_by_name(SectionName(b"bss"))
+            .unwrap();
+
+        fn dir(
+            target: OutputSectionId,
+            position: InsertPosition,
+            sections: &[OutputSectionId],
+        ) -> ResolvedInsertDirective<'_> {
+            ResolvedInsertDirective {
+                target,
+                position,
+                sections,
+            }
+        }
+
+        let mut order = vec![ro, data];
+        apply_insert_directives(
+            &mut order,
+            &[
+                dir(data, InsertPosition::After, &[exec]),
+                dir(exec, InsertPosition::After, &[bss]),
+            ],
+            &output_sections,
+        )
+        .unwrap();
+        assert_eq!(order, vec![ro, data, exec, bss]);
+
+        apply_insert_directives(
+            &mut order,
+            &[dir(data, InsertPosition::Before, &[bss])],
+            &output_sections,
+        )
+        .unwrap();
+        assert_eq!(order, vec![ro, bss, data, exec]);
+
+        // Duplicate entries are deduplicated; self-target and missing target error.
+        apply_insert_directives(
+            &mut order,
+            &[dir(data, InsertPosition::After, &[exec, exec])],
+            &output_sections,
+        )
+        .unwrap();
+        assert_eq!(order, vec![ro, bss, data, exec]);
+        assert!(
+            apply_insert_directives(
+                &mut order,
+                &[dir(bss, InsertPosition::After, &[bss])],
+                &output_sections
+            )
+            .is_err()
+        );
+
+        let mut missing = vec![ro];
+        assert!(
+            apply_insert_directives(
+                &mut missing,
+                &[dir(data, InsertPosition::After, &[exec])],
+                &output_sections
+            )
+            .is_err()
+        );
+        assert!(
+            apply_insert_directives(
+                &mut missing,
+                &[dir(data, InsertPosition::After, &[])],
+                &output_sections
+            )
+            .is_err()
+        );
+    }
 }

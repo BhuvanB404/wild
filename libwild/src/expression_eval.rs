@@ -459,7 +459,7 @@ fn evaluate_location<'data, P: Platform>(
             ExpressionValueKind::Relative(output_sections.primary_output_section(id))
         });
     let value = match expr_loc {
-        SymbolLoc::SectionStartRelative(_) => 0,
+        SymbolLoc::SectionStartRelative(_) | SymbolLoc::SectionStart(_) => 0,
         SymbolLoc::SectionEndRelative(id) | SymbolLoc::SectionEnd(id) => {
             let primary_id = output_sections.primary_output_section(*id);
             let primary_start = section_layouts.get(primary_id).mem_offset;
@@ -1458,6 +1458,7 @@ mod tests {
                 program_headers: Vec::new(),
                 location_counters: Vec::new(),
                 ordered_sections: Vec::new(),
+                insert_sections: Vec::new(),
             },
             symbol_id_range: SymbolIdRange::empty(),
             file_id: FileId::new(0, 0),
